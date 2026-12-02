@@ -1,0 +1,6 @@
+{
+  "max_diff_bytes": 48000,
+  "exclude_paths": [],
+  "gate_paths": {},
+  "block_at": "high"
+}

@@ -1,0 +1,145 @@
+name: AI CI review
+
+on:
+  pull_request:
+    branches: [codex/ai-ci-acceptance-base-333c754d]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions: {}
+
+concurrency:
+  group: ai-ci-review-pr-${{ github.event.pull_request.number }}-${{ (github.event.action != 'edited' || github.event.changes.base.ref.from != '') && 'review' || 'ignore-edit' }}
+  cancel-in-progress: true
+
+env:
+  REVIEW_PR: ${{ github.event.pull_request.number }}
+  REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
+  REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+  REVIEW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  REVIEW_GATES: ocr test-e2e
+
+jobs:
+  start:
+    name: AI CI eligibility
+    if: >-
+      github.event.pull_request.base.ref == 'codex/ai-ci-acceptance-base-333c754d' &&
+      !github.event.pull_request.draft &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
+      (github.event.pull_request.head.repo.id == github.event.repository.id ||
+      vars.AI_GATES_ALLOW_FORKS == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Publish pending checks in enforce mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_MODE: enforce
+        run: |
+          [[ "$REVIEW_MODE" == enforce ]] || exit 0
+          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$REVIEW_PR" --jq '.base.sha + " " + .head.sha')
+          [[ "$current" == "$REVIEW_BASE $REVIEW_HEAD" ]]
+          read -r -a gates <<< "$REVIEW_GATES"
+          for gate in "${gates[@]}"; do
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$REVIEW_HEAD" \
+              -f context="ai-ci/$gate" -f state=pending -f description='AI review running' \
+              -f target_url="$REVIEW_URL" --silent
+          done
+
+  review:
+    name: AI review (${{ matrix.gate }})
+    needs: start
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.gate == 'ocr' && 10 || 5 }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [ocr, test-e2e]
+    steps:
+      - name: Check out the trusted default-branch snapshot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Fetch PR objects without a checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$REVIEW_PR" =~ ^[0-9]+$ && "$REVIEW_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          credentials=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: Basic $credentials" \
+            git -c credential.helper= -c http.followRedirects=false \
+              fetch --no-tags --no-recurse-submodules origin "refs/pull/$REVIEW_PR/head"
+          [[ "$(git rev-parse FETCH_HEAD)" == "$REVIEW_HEAD" ]]
+
+      - name: Review the pinned diff with DeepSeek
+        env:
+          DEEPSEEK_MODEL: ${{ vars.DEEPSEEK_MODEL }}
+          AI_GATES_LLM_TRACE_CONTENT: ${{ vars.AI_GATES_LLM_TRACE_CONTENT }}
+          REVIEW_GATE: ${{ matrix.gate }}
+        run: |
+          context=()
+          if [[ -f .ci/ai-gates/context.md ]]; then
+            context=(--context .ci/ai-gates/context.md)
+          fi
+          python3 -I .ci/ai-gates/review.py --base "$REVIEW_BASE" --head "$REVIEW_HEAD" \
+            --gate "$REVIEW_GATE" --policy .ci/ai-gates/policy.json --prepare-only "${context[@]}"
+
+      - name: Display the review summary
+        if: ${{ always() }}
+        env:
+          REVIEW_GATE: ${{ matrix.gate }}
+        run: |
+          if [[ -f "ai-ci-reports/$REVIEW_GATE.md" ]]; then
+            cat "ai-ci-reports/$REVIEW_GATE.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the review report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ai-ci-${{ matrix.gate }}-${{ github.run_attempt }}
+          path: ai-ci-reports/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  conclude:
+    name: AI CI merge checks
+    if: ${{ always() && needs.start.result == 'success' }}
+    needs: [start, review]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Publish each job result for the reviewed commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$REVIEW_PR" --jq '.base.sha + " " + .head.sha')
+          [[ "$current" == "$REVIEW_BASE $REVIEW_HEAD" ]]
+          jobs=$(gh api --paginate --jq '.jobs[]' \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100")
+          read -r -a gates <<< "$REVIEW_GATES"
+          for gate in "${gates[@]}"; do
+            job=$(jq -cs --arg name "AI review ($gate)" '[.[] | select(.name == $name)] | max_by(.id) // {}' <<< "$jobs")
+            job_url=$(jq -r '.html_url // empty' <<< "$job")
+            state=failure
+            description='AI check failed or requires manual review'
+            if [[ $(jq -r '.conclusion' <<< "$job") == success ]]; then
+              state=success
+              description='AI check passed'
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$REVIEW_HEAD" \
+              -f context="ai-ci/$gate" -f state="$state" -f description="$description" \
+              -f target_url="${job_url:-$REVIEW_URL}" --silent
+          done
