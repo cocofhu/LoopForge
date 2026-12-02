@@ -1,32 +1,25 @@
 name: AI CI review
 
 on:
-  pull_request:
+  push:
     branches: [codex/ai-ci-acceptance-base-333c754d]
-    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 permissions: {}
 
 concurrency:
-  group: ai-ci-review-pr-${{ github.event.pull_request.number }}-${{ (github.event.action != 'edited' || github.event.changes.base.ref.from != '') && 'review' || 'ignore-edit' }}
+  group: ai-ci-acceptance-push
   cancel-in-progress: true
 
 env:
-  REVIEW_PR: ${{ github.event.pull_request.number }}
-  REVIEW_BASE: ${{ github.event.pull_request.base.sha }}
-  REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+  REVIEW_PR: "3"
+  REVIEW_BASE: ${{ github.sha }}
+  REVIEW_HEAD: d1116bbe4132a84eecea089ae9e29f761e98d5f7
   REVIEW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
   REVIEW_GATES: ocr test-e2e
 
 jobs:
   start:
     name: AI CI eligibility
-    if: >-
-      github.event.pull_request.base.ref == 'codex/ai-ci-acceptance-base-333c754d' &&
-      !github.event.pull_request.draft &&
-      (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
-      (github.event.pull_request.head.repo.id == github.event.repository.id ||
-      vars.AI_GATES_ALLOW_FORKS == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -63,7 +56,7 @@ jobs:
       - name: Check out the trusted default-branch snapshot
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
 
