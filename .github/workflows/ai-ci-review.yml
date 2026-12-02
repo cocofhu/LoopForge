@@ -12,7 +12,7 @@ concurrency:
 
 env:
   REVIEW_PR: "3"
-  REVIEW_BASE: ${{ github.sha }}
+  REVIEW_BASE: 66da86a23b864a35ac1dbe46530bdbdb0cf6d9f1
   REVIEW_HEAD: d1116bbe4132a84eecea089ae9e29f761e98d5f7
   REVIEW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
   REVIEW_GATES: ocr test-e2e
